@@ -22,3 +22,11 @@ And then configure your project as follows:
 
 - `src/pqrs/osx/accessibility/*.swift`
 - `include/pqrs/osx/accessibility/impl/Bridging-Header.h` as Bridging Header
+
+## Refreshing vendored dependencies
+
+Run the following command from the repository root.
+
+```shell
+make -C vendor update
+```
