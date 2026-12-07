@@ -1,5 +1,6 @@
 #import "AppDelegate.h"
 #include <pqrs/osx/accessibility.hpp>
+#include <pqrs/signal_slot/scoped_connection.hpp>
 
 namespace {
 NSTextField* makeLabel(NSRect frame, CGFloat fontSize, NSColor* color) {
@@ -68,7 +69,9 @@ NSString* makeDetectionSourceString(pqrs::osx::accessibility::application::detec
 
 @end
 
-@implementation AppDelegate
+@implementation AppDelegate {
+  pqrs::signal_slot::scoped_connection _accessibilityConnection;
+}
 
 - (void)applicationDidFinishLaunching:(NSNotification*)notification {
   (void)notification;
@@ -98,9 +101,9 @@ NSString* makeDetectionSourceString(pqrs::osx::accessibility::application::detec
       configuration);
 
   if (auto monitor = pqrs::osx::accessibility::monitor::get_shared_monitor().lock()) {
-    AppDelegate* appDelegate = self;
+    __weak AppDelegate* appDelegate = self;
 
-    monitor->frontmost_application_changed.connect([appDelegate](auto&& application_ptr) {
+    const auto onApplicationChanged = [appDelegate](const auto& application_ptr) {
       NSMutableArray<NSString*>* lines = [NSMutableArray array];
 
       NSString* name = makeUTF8String(application_ptr->get_name(), @"(unknown)");
@@ -127,9 +130,9 @@ NSString* makeDetectionSourceString(pqrs::osx::accessibility::application::detec
       dispatch_async(dispatch_get_main_queue(), ^{
         appDelegate.applicationLabel.stringValue = text;
       });
-    });
+    };
 
-    monitor->focused_ui_element_changed.connect([appDelegate](auto&& focused_ui_element_ptr) {
+    const auto onFocusedUIElementChanged = [appDelegate](const auto& focused_ui_element_ptr) {
       NSString* roleText = nil;
       NSString* detailText = @"";
 
@@ -170,8 +173,12 @@ NSString* makeDetectionSourceString(pqrs::osx::accessibility::application::detec
         appDelegate.roleLabel.stringValue = roleText;
         appDelegate.detailLabel.stringValue = detailText;
       });
-    });
+    };
 
+    _accessibilityConnection = monitor->connect({
+        .frontmost_application_changed = onApplicationChanged,
+        .focused_ui_element_changed = onFocusedUIElementChanged,
+    });
     monitor->trigger();
   }
 }
@@ -191,6 +198,7 @@ NSString* makeDetectionSourceString(pqrs::osx::accessibility::application::detec
 - (void)applicationWillTerminate:(NSNotification*)notification {
   (void)notification;
 
+  _accessibilityConnection.reset();
   pqrs::osx::accessibility::monitor::terminate_shared_monitor();
   pqrs::dispatcher::extra::terminate_shared_dispatcher();
 }

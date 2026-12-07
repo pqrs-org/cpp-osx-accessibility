@@ -1,8 +1,163 @@
 #include <boost/ut.hpp>
+#include <chrono>
+#include <cstdlib>
+#include <future>
+#include <memory>
 #include <pqrs/osx/accessibility.hpp>
+#include <pqrs/thread_wait.hpp>
+#include <utility>
+#include <vector>
+
+namespace {
+pqrs_osx_accessibility_monitor_callback monitor_callback = nullptr;
+}
+
+// Simulate the Swift bridge so the C++ subscription test needs no Accessibility permission.
+void pqrs_osx_accessibility_monitor_set_callback(pqrs_osx_accessibility_monitor_callback callback,
+                                                 const pqrs_osx_accessibility_monitoring*,
+                                                 uint64_t) {
+  monitor_callback = callback;
+}
+
+void pqrs_osx_accessibility_monitor_unset_callback(uint64_t) {
+  monitor_callback = nullptr;
+}
+
+void pqrs_osx_accessibility_monitor_trigger(uint64_t) {
+  pqrs_osx_accessibility_snapshot snapshot{};
+  snapshot.application_name = "TextEdit";
+  snapshot.role = "AXTextArea";
+  monitor_callback(1, &snapshot);
+}
 
 int main() {
   using namespace boost::ut;
+
+  "monitor notification subscriptions"_test = [] {
+    using monitor = pqrs::osx::accessibility::monitor;
+
+    auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(
+        std::make_shared<pqrs::dispatcher::hardware_time_source>());
+    auto barrier_id = pqrs::dispatcher::object_id::make_new_object_id();
+    dispatcher->attach(barrier_id);
+
+    auto trigger_and_wait = [&](monitor& instance) {
+      instance.trigger();
+
+      auto wait = pqrs::make_thread_wait();
+      if (!dispatcher->enqueue(barrier_id, [wait] { wait->notify(); })) {
+        std::abort();
+      }
+      wait->wait_notice();
+    };
+
+    monitor::initialize_shared_monitor(dispatcher);
+    auto instance = monitor::get_shared_monitor().lock();
+    expect(!instance->connect({}).connected());
+
+    std::vector<std::string> notifications;
+    bool delivered_on_dispatcher = true;
+    auto connection = instance->connect({
+        .frontmost_application_changed = [&](monitor::application_snapshot snapshot) {
+          delivered_on_dispatcher &= dispatcher->dispatcher_thread();
+          notifications.push_back(snapshot->get_name().value()); },
+        .focused_ui_element_changed = [&](monitor::focused_ui_element_snapshot snapshot) {
+          delivered_on_dispatcher &= dispatcher->dispatcher_thread();
+          notifications.push_back(snapshot->get_role().value()); },
+    });
+    expect(connection.connected());
+    trigger_and_wait(*instance);
+    expect(delivered_on_dispatcher);
+    expect(notifications == std::vector<std::string>{"TextEdit", "AXTextArea"});
+
+    connection.reset();
+    trigger_and_wait(*instance);
+    expect(notifications.size() == 2_u);
+
+    const monitor::handlers focus_handlers{
+        .focused_ui_element_changed = [&](monitor::focused_ui_element_snapshot snapshot) {
+          notifications.push_back(snapshot->get_role().value());
+        },
+    };
+    auto focus_only = instance->connect(focus_handlers);
+    expect(focus_only.connected());
+    expect(static_cast<bool>(focus_handlers.focused_ui_element_changed));
+    trigger_and_wait(*instance);
+    expect(notifications == std::vector<std::string>{"TextEdit", "AXTextArea", "AXTextArea"});
+
+    monitor::terminate_shared_monitor();
+    expect(!focus_only.connected());
+    expect(!instance->connect({.frontmost_application_changed = [](auto) {}}).connected());
+
+    monitor::initialize_shared_monitor(dispatcher);
+    auto replacement = monitor::get_shared_monitor().lock();
+    unsigned replacement_notifications = 0;
+    auto replacement_connection = replacement->connect({
+        .frontmost_application_changed = [&](auto) { ++replacement_notifications; },
+    });
+    trigger_and_wait(*instance);
+    expect(replacement_notifications == 0_u);
+    trigger_and_wait(*replacement);
+    expect(replacement_notifications == 1_u);
+    expect(notifications.size() == 3_u);
+
+    monitor::terminate_shared_monitor();
+    dispatcher->detach(barrier_id);
+    dispatcher->terminate();
+  };
+
+  "monitor destroys moved handler captures off the dispatcher"_test = [] {
+    using monitor = pqrs::osx::accessibility::monitor;
+    using namespace std::chrono_literals;
+
+    auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(
+        std::make_shared<pqrs::dispatcher::hardware_time_source>());
+    auto object_id = std::make_shared<pqrs::dispatcher::object_id>(
+        pqrs::dispatcher::object_id::make_new_object_id());
+    dispatcher->attach(*object_id);
+
+    monitor::initialize_shared_monitor(dispatcher);
+    auto instance = monitor::get_shared_monitor().lock();
+    for (bool active : {true, false}) {
+      if (!active) {
+        monitor::terminate_shared_monitor();
+      }
+
+      auto transferred = std::make_shared<std::promise<bool>>();
+      auto destroyed = std::make_shared<std::promise<bool>>();
+      auto transfer_result = transferred->get_future();
+      auto destruction_result = destroyed->get_future();
+
+      if (!dispatcher->enqueue(*object_id, [dispatcher, object_id, instance, active, transferred, destroyed] {
+            auto capture = std::shared_ptr<void>(nullptr, [dispatcher, object_id, destroyed](void*) {
+              // A destructor running on the dispatcher would stall this task.
+              auto barrier = std::make_shared<std::promise<void>>();
+              auto crossed = barrier->get_future();
+              auto enqueued = dispatcher->enqueue(*object_id, [barrier] { barrier->set_value(); });
+              destroyed->set_value(enqueued && crossed.wait_for(2s) == std::future_status::ready &&
+                                   !dispatcher->dispatcher_thread());
+            });
+
+            monitor::handlers callbacks{
+                .frontmost_application_changed = [capture](auto) {},
+                .focused_ui_element_changed = [capture = std::move(capture)](auto) {},
+            };
+            auto connection = instance->connect(std::move(callbacks));
+            transferred->set_value(!callbacks.frontmost_application_changed &&
+                                   !callbacks.focused_ui_element_changed &&
+                                   connection.connected() == active);
+            connection.reset();
+          })) {
+        std::abort();
+      }
+
+      expect(transfer_result.wait_for(5s) == std::future_status::ready && transfer_result.get());
+      expect(destruction_result.wait_for(5s) == std::future_status::ready && destruction_result.get());
+    }
+
+    dispatcher->detach(*object_id);
+    dispatcher->terminate();
+  };
 
   "monitor configuration equality"_test = [] {
     auto a = pqrs::osx::accessibility::monitor::configuration{};
