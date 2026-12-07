@@ -179,7 +179,7 @@ NSString* makeDetectionSourceString(pqrs::osx::accessibility::application::detec
         .frontmost_application_changed = onApplicationChanged,
         .focused_ui_element_changed = onFocusedUIElementChanged,
     });
-    monitor->trigger();
+    monitor->async_trigger();
   }
 }
 

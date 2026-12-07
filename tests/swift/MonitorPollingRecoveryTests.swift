@@ -67,6 +67,7 @@ final class MonitorPollingRecoveryTests: XCTestCase {
   }
 
   private static var publishedSnapshots: [PublishedSnapshot] = []
+  private static var forcedTriggerGenerations: [UInt64] = []
 
   func testRecoverySnapshotPublishesGeometryAndTitleChangesWithoutARole() {
     let fixture = MonitorPollingFixture()
@@ -303,6 +304,50 @@ final class MonitorPollingRecoveryTests: XCTestCase {
       [.focusedUIElement, .focusedUIElement]
     )
     XCTAssertEqual(fixture.observationControllerMonitoringOptions, [.focusedUIElement])
+  }
+
+  func testExportedTriggerQueuesForcedRefreshAndDiscardsStaleRequests() async {
+    let monitor = PQRSOSXAccessibility.Monitor.shared
+    Self.forcedTriggerGenerations = []
+    defer { monitor.unsetCallback(generation: 2) }
+
+    monitor.setCallback(
+      { force, _ in
+        if force != 0 {
+          MainActor.assumeIsolated {
+            MonitorPollingRecoveryTests.forcedTriggerGenerations.append(1)
+          }
+        }
+      }, monitoringOptions: [], generation: 1)
+
+    // The caller must return while the main queue is still occupied.
+    let returned = DispatchSemaphore(value: 0)
+    DispatchQueue.global().async {
+      PQRSOSXAccessibilityMonitorTrigger(1)
+      returned.signal()
+    }
+    XCTAssertEqual(returned.wait(timeout: .now() + 2), .success)
+
+    monitor.unsetCallback(generation: 1)
+    monitor.setCallback(
+      { force, _ in
+        if force != 0 {
+          MainActor.assumeIsolated {
+            MonitorPollingRecoveryTests.forcedTriggerGenerations.append(2)
+          }
+        }
+      }, monitoringOptions: [], generation: 2)
+
+    PQRSOSXAccessibilityMonitorTrigger(2)
+    PQRSOSXAccessibilityMonitorTrigger(2)
+    XCTAssertTrue(Self.forcedTriggerGenerations.isEmpty)
+
+    await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+      DispatchQueue.main.async {
+        continuation.resume()
+      }
+    }
+    XCTAssertEqual(Self.forcedTriggerGenerations, [2, 2])
   }
 
   private func geometry(x: Double) -> WindowGeometry {

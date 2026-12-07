@@ -42,7 +42,7 @@ int main() {
     dispatcher->attach(barrier_id);
 
     auto trigger_and_wait = [&](monitor& instance) {
-      instance.trigger();
+      instance.async_trigger();
 
       auto wait = pqrs::make_thread_wait();
       if (!dispatcher->enqueue(barrier_id, [wait] { wait->notify(); })) {

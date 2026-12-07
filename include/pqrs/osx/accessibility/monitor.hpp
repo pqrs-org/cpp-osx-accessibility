@@ -232,9 +232,10 @@ public:
     return shared_monitor_;
   }
 
-  // Retrieves a snapshot of the current state and delivers it asynchronously.
+  // Schedules snapshot retrieval on MainActor, then delivers the snapshot on
+  // the dispatcher. Requests are scoped to the current monitor generation.
   // A typical use is to call this immediately after subscribing.
-  void trigger() {
+  void async_trigger() {
     if (active_.load()) {
       pqrs_osx_accessibility_monitor_trigger(generation_);
     }
@@ -348,7 +349,7 @@ private:
     auto current_focused_ui_element = make_focused_ui_element(*snapshot);
 
     enqueue_to_dispatcher([this, forced, current_application, current_focused_ui_element] {
-      // `force` is non-zero when trigger() explicitly requests callbacks even if the snapshot is unchanged.
+      // `force` is non-zero when async_trigger() explicitly requests callbacks even if the snapshot is unchanged.
       if (forced || *last_application_ != *current_application) {
         last_application_ = current_application;
         notifications_(current_application);
