@@ -45,7 +45,9 @@ int main() {
       instance.async_trigger();
 
       auto wait = pqrs::make_thread_wait();
-      if (!dispatcher->enqueue(barrier_id, [wait] { wait->notify(); })) {
+      if (!dispatcher->enqueue(barrier_id, [wait] {
+            wait->notify();
+          })) {
         std::abort();
       }
       wait->wait_notice();
@@ -60,10 +62,12 @@ int main() {
     auto connection = instance->connect({
         .frontmost_application_changed = [&](monitor::application_snapshot snapshot) {
           delivered_on_dispatcher &= dispatcher->dispatcher_thread();
-          notifications.push_back(snapshot->get_name().value()); },
+          notifications.push_back(snapshot->get_name().value());
+        },
         .focused_ui_element_changed = [&](monitor::focused_ui_element_snapshot snapshot) {
           delivered_on_dispatcher &= dispatcher->dispatcher_thread();
-          notifications.push_back(snapshot->get_role().value()); },
+          notifications.push_back(snapshot->get_role().value());
+        },
     });
     expect(connection.connected());
     trigger_and_wait(*instance);
@@ -93,7 +97,9 @@ int main() {
     auto replacement = monitor::get_shared_monitor().lock();
     unsigned replacement_notifications = 0;
     auto replacement_connection = replacement->connect({
-        .frontmost_application_changed = [&](auto) { ++replacement_notifications; },
+        .frontmost_application_changed = [&](auto) {
+          ++replacement_notifications;
+        },
     });
     trigger_and_wait(*instance);
     expect(replacement_notifications == 0_u);
@@ -133,7 +139,9 @@ int main() {
               // A destructor running on the dispatcher would stall this task.
               auto barrier = std::make_shared<std::promise<void>>();
               auto crossed = barrier->get_future();
-              auto enqueued = dispatcher->enqueue(*object_id, [barrier] { barrier->set_value(); });
+              auto enqueued = dispatcher->enqueue(*object_id, [barrier] {
+                barrier->set_value();
+              });
               destroyed->set_value(enqueued && crossed.wait_for(2s) == std::future_status::ready &&
                                    !dispatcher->dispatcher_thread());
             });
