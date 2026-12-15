@@ -22,7 +22,7 @@
 #include <variant>
 
 namespace pqrs::osx::accessibility {
-class monitor final : public dispatcher::extra::dispatcher_client {
+class monitor final : public dispatcher::dispatcher_client {
 public:
   // Selects the Accessibility features used by the monitor.
   struct configuration final {
@@ -110,7 +110,7 @@ private:
   }
 
   // Keep the guard first so member initialization failures also detach.
-  pqrs::dispatcher::extra::dispatcher_client_constructor_exception_guard dispatcher_client_constructor_exception_guard_{*this};
+  pqrs::dispatcher::dispatcher_client_constructor_exception_guard dispatcher_client_constructor_exception_guard_{*this};
 
   monitor(const monitor&) = delete;
 

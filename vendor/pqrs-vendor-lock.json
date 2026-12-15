@@ -4,5 +4,6 @@
   "pqrs_gsl",
   "pqrs_osx_autorelease_pool",
   "pqrs_signal_slot",
+  "pqrs_thread_wait",
   "ut"
 ]

@@ -8,6 +8,18 @@
 #include <utility>
 #include <vector>
 
+class test_dispatcher_client final : public pqrs::dispatcher::dispatcher_client {
+public:
+  explicit test_dispatcher_client(std::weak_ptr<pqrs::dispatcher::dispatcher> dispatcher)
+      : dispatcher_client(std::move(dispatcher)) {
+  }
+  using dispatcher_client::detach_from_dispatcher;
+
+  ~test_dispatcher_client() override {
+    detach_from_dispatcher();
+  }
+};
+
 namespace {
 pqrs_osx_accessibility_monitor_callback monitor_callback = nullptr;
 }
@@ -38,14 +50,13 @@ int main() {
 
     auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(
         std::make_shared<pqrs::dispatcher::hardware_time_source>());
-    auto barrier_id = pqrs::dispatcher::object_id::make_new_object_id();
-    dispatcher->attach(barrier_id);
+    test_dispatcher_client barrier(dispatcher);
 
     auto trigger_and_wait = [&](monitor& instance) {
       instance.async_trigger();
 
       auto wait = pqrs::make_thread_wait();
-      if (!dispatcher->enqueue(barrier_id, [wait] {
+      if (!barrier.enqueue_to_dispatcher([wait] {
             wait->notify();
           })) {
         std::abort();
@@ -108,7 +119,7 @@ int main() {
     expect(notifications.size() == 3_u);
 
     monitor::terminate_shared_monitor();
-    dispatcher->detach(barrier_id);
+    barrier.detach_from_dispatcher();
     dispatcher->terminate();
   };
 
@@ -118,9 +129,7 @@ int main() {
 
     auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(
         std::make_shared<pqrs::dispatcher::hardware_time_source>());
-    auto object_id = std::make_shared<pqrs::dispatcher::object_id>(
-        pqrs::dispatcher::object_id::make_new_object_id());
-    dispatcher->attach(*object_id);
+    auto barrier = std::make_shared<test_dispatcher_client>(dispatcher);
 
     monitor::initialize_shared_monitor(dispatcher);
     auto instance = monitor::get_shared_monitor().lock();
@@ -134,13 +143,13 @@ int main() {
       auto transfer_result = transferred->get_future();
       auto destruction_result = destroyed->get_future();
 
-      if (!dispatcher->enqueue(*object_id, [dispatcher, object_id, instance, active, transferred, destroyed] {
-            auto capture = std::shared_ptr<void>(nullptr, [dispatcher, object_id, destroyed](void*) {
+      if (!barrier->enqueue_to_dispatcher([dispatcher, barrier, instance, active, transferred, destroyed] {
+            auto capture = std::shared_ptr<void>(nullptr, [dispatcher, barrier, destroyed](void*) {
               // A destructor running on the dispatcher would stall this task.
-              auto barrier = std::make_shared<std::promise<void>>();
-              auto crossed = barrier->get_future();
-              auto enqueued = dispatcher->enqueue(*object_id, [barrier] {
-                barrier->set_value();
+              auto completion = std::make_shared<std::promise<void>>();
+              auto crossed = completion->get_future();
+              auto enqueued = barrier->enqueue_to_dispatcher([completion] {
+                completion->set_value();
               });
               destroyed->set_value(enqueued && crossed.wait_for(2s) == std::future_status::ready &&
                                    !dispatcher->dispatcher_thread());
@@ -163,7 +172,7 @@ int main() {
       expect(destruction_result.wait_for(5s) == std::future_status::ready && destruction_result.get());
     }
 
-    dispatcher->detach(*object_id);
+    barrier->detach_from_dispatcher();
     dispatcher->terminate();
   };
 
