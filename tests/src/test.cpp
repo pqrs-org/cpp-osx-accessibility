@@ -1,4 +1,5 @@
 #include <boost/ut.hpp>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <future>
@@ -123,7 +124,7 @@ int main() {
     dispatcher->terminate();
   };
 
-  "monitor destroys moved handler captures off the dispatcher"_test = [] {
+  "monitor destroys moved handler captures synchronously"_test = [] {
     using monitor = pqrs::osx::accessibility::monitor;
     using namespace std::chrono_literals;
 
@@ -140,19 +141,14 @@ int main() {
 
       auto transferred = std::make_shared<std::promise<bool>>();
       auto destroyed = std::make_shared<std::promise<bool>>();
+      auto destroyed_before_return = std::make_shared<std::atomic_bool>(false);
       auto transfer_result = transferred->get_future();
       auto destruction_result = destroyed->get_future();
 
-      if (!barrier->enqueue_to_dispatcher([dispatcher, barrier, instance, active, transferred, destroyed] {
-            auto capture = std::shared_ptr<void>(nullptr, [dispatcher, barrier, destroyed](void*) {
-              // A destructor running on the dispatcher would stall this task.
-              auto completion = std::make_shared<std::promise<void>>();
-              auto crossed = completion->get_future();
-              auto enqueued = barrier->enqueue_to_dispatcher([completion] {
-                completion->set_value();
-              });
-              destroyed->set_value(enqueued && crossed.wait_for(2s) == std::future_status::ready &&
-                                   !dispatcher->dispatcher_thread());
+      if (!barrier->enqueue_to_dispatcher([dispatcher, instance, active, transferred, destroyed, destroyed_before_return] {
+            auto capture = std::shared_ptr<void>(nullptr, [dispatcher, destroyed, destroyed_before_return](void*) {
+              destroyed_before_return->store(true);
+              destroyed->set_value(dispatcher->dispatcher_thread());
             });
 
             monitor::handlers callbacks{
@@ -160,10 +156,11 @@ int main() {
                 .focused_ui_element_changed = [capture = std::move(capture)](auto) {},
             };
             auto connection = instance->connect(std::move(callbacks));
-            transferred->set_value(!callbacks.frontmost_application_changed &&
-                                   !callbacks.focused_ui_element_changed &&
-                                   connection.connected() == active);
+            auto moved = !callbacks.frontmost_application_changed &&
+                         !callbacks.focused_ui_element_changed &&
+                         connection.connected() == active;
             connection.reset();
+            transferred->set_value(moved && destroyed_before_return->load());
           })) {
         std::abort();
       }
