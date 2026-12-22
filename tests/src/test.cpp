@@ -15,8 +15,6 @@ public:
   explicit test_dispatcher_client(std::weak_ptr<pqrs::dispatcher::dispatcher> dispatcher)
       : dispatcher_client(std::move(dispatcher)) {
   }
-  using dispatcher_client::detach_from_dispatcher;
-
   ~test_dispatcher_client() override {
     detach_from_dispatcher();
   }
@@ -52,13 +50,13 @@ int main() {
 
     auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(
         std::make_shared<pqrs::dispatcher::hardware_time_source>());
-    test_dispatcher_client barrier(dispatcher);
+    auto barrier = std::make_unique<test_dispatcher_client>(dispatcher);
 
     auto trigger_and_wait = [&] {
       monitor::async_trigger_shared();
 
       auto wait = pqrs::make_thread_wait();
-      if (!barrier.enqueue_to_dispatcher([wait] {
+      if (!barrier->enqueue_to_dispatcher([wait] {
             wait->notify();
           })) {
         std::abort();
@@ -129,7 +127,7 @@ int main() {
     expect(notifications.size() == 3_u);
 
     monitor::terminate_shared_monitor();
-    barrier.detach_from_dispatcher();
+    barrier.reset();
     dispatcher->terminate();
   };
 
@@ -139,49 +137,41 @@ int main() {
 
     auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(
         std::make_shared<pqrs::dispatcher::hardware_time_source>());
-    auto barrier = std::make_shared<test_dispatcher_client>(dispatcher);
+    auto barrier = std::make_unique<test_dispatcher_client>(dispatcher);
 
     monitor::initialize_shared_monitor(dispatcher);
-    for (bool active : {true, false}) {
-      if (!active) {
-        monitor::terminate_shared_monitor();
-      }
 
-      auto transferred = std::make_shared<std::promise<bool>>();
-      auto destroyed = std::make_shared<std::promise<bool>>();
-      auto destroyed_before_return = std::make_shared<std::atomic_bool>(false);
-      auto transfer_result = transferred->get_future();
-      auto destruction_result = destroyed->get_future();
+    auto transferred = std::make_shared<std::promise<bool>>();
+    auto destroyed = std::make_shared<std::promise<bool>>();
+    auto destroyed_before_return = std::make_shared<std::atomic_bool>(false);
+    auto transfer_result = transferred->get_future();
+    auto destruction_result = destroyed->get_future();
 
-      if (!barrier->enqueue_to_dispatcher([dispatcher, active, transferred, destroyed, destroyed_before_return] {
-            auto capture = std::shared_ptr<void>(nullptr, [dispatcher, destroyed, destroyed_before_return](void*) {
-              destroyed_before_return->store(true);
-              destroyed->set_value(dispatcher->dispatcher_thread());
-            });
+    if (!barrier->enqueue_to_dispatcher([dispatcher, transferred, destroyed, destroyed_before_return] {
+          auto capture = std::shared_ptr<void>(nullptr, [dispatcher, destroyed, destroyed_before_return](void*) {
+            destroyed_before_return->store(true);
+            destroyed->set_value(dispatcher->dispatcher_thread());
+          });
 
-            monitor::handlers callbacks{
-                .frontmost_application_changed = [capture](auto) {},
-                .focused_ui_element_changed = [capture = std::move(capture)](auto) {},
-            };
-            auto connection = monitor::connect_shared(std::move(callbacks));
-            auto handlers_were_taken = !callbacks.frontmost_application_changed &&
-                                       !callbacks.focused_ui_element_changed;
-            auto result_is_expected = connection.connected() == active &&
-                                      handlers_were_taken == active;
-            connection.reset();
-            if (!active) {
-              callbacks = {};
-            }
-            transferred->set_value(result_is_expected && destroyed_before_return->load());
-          })) {
-        std::abort();
-      }
-
-      expect(transfer_result.wait_for(5s) == std::future_status::ready && transfer_result.get());
-      expect(destruction_result.wait_for(5s) == std::future_status::ready && destruction_result.get());
+          monitor::handlers callbacks{
+              .frontmost_application_changed = [capture](auto) {},
+              .focused_ui_element_changed = [capture = std::move(capture)](auto) {},
+          };
+          auto connection = monitor::connect_shared(std::move(callbacks));
+          auto handlers_were_taken = !callbacks.frontmost_application_changed &&
+                                     !callbacks.focused_ui_element_changed;
+          auto connected = connection.connected();
+          connection.reset();
+          transferred->set_value(connected && handlers_were_taken && destroyed_before_return->load());
+        })) {
+      std::abort();
     }
 
-    barrier->detach_from_dispatcher();
+    expect(transfer_result.wait_for(5s) == std::future_status::ready && transfer_result.get());
+    expect(destruction_result.wait_for(5s) == std::future_status::ready && destruction_result.get());
+
+    monitor::terminate_shared_monitor();
+    barrier.reset();
     dispatcher->terminate();
   };
 

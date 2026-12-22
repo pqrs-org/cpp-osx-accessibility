@@ -54,15 +54,6 @@ public:
   };
 
 private:
-  // Omitted handlers are ignored. Both handlers run on the dispatcher thread.
-  // Lvalues are copied. Rvalues are cleared when their handlers are taken.
-  // Keep the connection while notifications are needed and reset or destroy
-  // it outside its callbacks. Handler captures are destroyed synchronously
-  // by the thread that releases the last reference to them.
-  [[nodiscard]] signal_slot::scoped_connection connect(const handlers& callbacks) {
-    return connect(handlers(callbacks));
-  }
-
   [[nodiscard]] signal_slot::scoped_connection connect(handlers&& callbacks) {
     if (!callbacks.frontmost_application_changed && !callbacks.focused_ui_element_changed) {
       return {};
@@ -76,12 +67,7 @@ private:
       return {};
     }
 
-    auto notifications = get_notifications();
-    if (!notifications) {
-      return {};
-    }
-
-    auto connection = notifications->connect([callbacks = std::move(stored)](const notification& event) {
+    return notifications_.connect([callbacks = std::move(stored)](const notification& event) {
       if (const auto* snapshot = std::get_if<application_snapshot>(&event)) {
         if (callbacks->frontmost_application_changed) {
           callbacks->frontmost_application_changed(*snapshot);
@@ -90,15 +76,8 @@ private:
         callbacks->focused_ui_element_changed(std::get<focused_ui_element_snapshot>(event));
       }
     });
-
-    // Termination can disconnect the signal while this subscription is being registered.
-    if (!active_.load()) {
-      return {};
-    }
-    return connection;
   }
 
-private:
   using notification = std::variant<application_snapshot, focused_ui_element_snapshot>;
 
   // Keep the guard first so member initialization failures also detach.
@@ -211,6 +190,11 @@ public:
   // let callers lock it and retain the monitor past terminate_shared_monitor().
   // Its destructor would then detach on whichever thread drops the last
   // reference, rather than during the controlled shutdown above.
+  // Omitted handlers are ignored. Both handlers run on the dispatcher thread.
+  // Lvalues are copied. Rvalues are cleared when their handlers are taken.
+  // Keep the connection while notifications are needed and reset or destroy
+  // it outside its callbacks. Handler captures are destroyed synchronously
+  // by the thread that releases the last reference to them.
   [[nodiscard]] static signal_slot::scoped_connection connect_shared(const handlers& callbacks) {
     return connect_shared(handlers(callbacks));
   }
@@ -359,16 +343,12 @@ private:
       // `force` is non-zero when async_trigger() explicitly requests callbacks even if the snapshot is unchanged.
       if (forced || *last_application_ != *current_application) {
         last_application_ = current_application;
-        if (auto notifications = get_notifications()) {
-          (*notifications)(current_application);
-        }
+        notifications_(current_application);
       }
 
       if (forced || *last_focused_ui_element_ != *current_focused_ui_element) {
         last_focused_ui_element_ = current_focused_ui_element;
-        if (auto notifications = get_notifications()) {
-          (*notifications)(current_focused_ui_element);
-        }
+        notifications_(current_focused_ui_element);
       }
     });
   }
@@ -378,14 +358,7 @@ private:
   // Distinguishes delayed operations from a previous shared monitor instance.
   static inline std::atomic_uint64_t next_generation_{1};
 
-  using notification_signal = signal_slot::signal<void(const notification&)>;
-  std::shared_ptr<notification_signal> get_notifications() {
-    std::lock_guard lock(notifications_mutex_);
-    return notifications_;
-  }
-
-  std::mutex notifications_mutex_;
-  std::shared_ptr<notification_signal> notifications_{std::make_shared<notification_signal>()};
+  signal_slot::signal<void(const notification&)> notifications_;
   application_snapshot last_application_{std::make_shared<const application>()};
   focused_ui_element_snapshot last_focused_ui_element_{std::make_shared<const focused_ui_element>()};
   const uint64_t generation_{next_generation_.fetch_add(1)};
