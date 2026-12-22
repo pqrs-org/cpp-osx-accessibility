@@ -6,6 +6,7 @@
 #include <memory>
 #include <pqrs/osx/accessibility.hpp>
 #include <pqrs/thread_wait.hpp>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -53,8 +54,8 @@ int main() {
         std::make_shared<pqrs::dispatcher::hardware_time_source>());
     test_dispatcher_client barrier(dispatcher);
 
-    auto trigger_and_wait = [&](monitor& instance) {
-      instance.async_trigger();
+    auto trigger_and_wait = [&] {
+      monitor::async_trigger_shared();
 
       auto wait = pqrs::make_thread_wait();
       if (!barrier.enqueue_to_dispatcher([wait] {
@@ -66,12 +67,11 @@ int main() {
     };
 
     monitor::initialize_shared_monitor(dispatcher);
-    auto instance = monitor::get_shared_monitor().lock();
-    expect(!instance->connect({}).connected());
+    expect(!monitor::connect_shared({}).connected());
 
     std::vector<std::string> notifications;
     bool delivered_on_dispatcher = true;
-    auto connection = instance->connect({
+    auto connection = monitor::connect_shared({
         .frontmost_application_changed = [&](monitor::application_snapshot snapshot) {
           delivered_on_dispatcher &= dispatcher->dispatcher_thread();
           notifications.push_back(snapshot->get_name().value());
@@ -82,12 +82,12 @@ int main() {
         },
     });
     expect(connection.connected());
-    trigger_and_wait(*instance);
+    trigger_and_wait();
     expect(delivered_on_dispatcher);
     expect(notifications == std::vector<std::string>{"TextEdit", "AXTextArea"});
 
     connection.reset();
-    trigger_and_wait(*instance);
+    trigger_and_wait();
     expect(notifications.size() == 2_u);
 
     const monitor::handlers focus_handlers{
@@ -95,27 +95,36 @@ int main() {
           notifications.push_back(snapshot->get_role().value());
         },
     };
-    auto focus_only = instance->connect(focus_handlers);
+    auto focus_only = monitor::connect_shared(focus_handlers);
     expect(focus_only.connected());
     expect(static_cast<bool>(focus_handlers.focused_ui_element_changed));
-    trigger_and_wait(*instance);
+    trigger_and_wait();
     expect(notifications == std::vector<std::string>{"TextEdit", "AXTextArea", "AXTextArea"});
 
+    auto handler_destroyed_on = std::make_shared<std::thread::id>();
+    auto capture = std::shared_ptr<int>(new int(0), [handler_destroyed_on](int* value) {
+      *handler_destroyed_on = std::this_thread::get_id();
+      delete value;
+    });
+    auto held_connection = monitor::connect_shared({
+        .frontmost_application_changed = [capture](auto) {},
+    });
+    capture.reset();
+
     monitor::terminate_shared_monitor();
+    expect(*handler_destroyed_on == std::this_thread::get_id());
+    expect(!held_connection.connected());
     expect(!focus_only.connected());
-    expect(!instance->connect({.frontmost_application_changed = [](auto) {}}).connected());
+    expect(!monitor::connect_shared({.frontmost_application_changed = [](auto) {}}).connected());
 
     monitor::initialize_shared_monitor(dispatcher);
-    auto replacement = monitor::get_shared_monitor().lock();
     unsigned replacement_notifications = 0;
-    auto replacement_connection = replacement->connect({
+    auto replacement_connection = monitor::connect_shared({
         .frontmost_application_changed = [&](auto) {
           ++replacement_notifications;
         },
     });
-    trigger_and_wait(*instance);
-    expect(replacement_notifications == 0_u);
-    trigger_and_wait(*replacement);
+    trigger_and_wait();
     expect(replacement_notifications == 1_u);
     expect(notifications.size() == 3_u);
 
@@ -133,7 +142,6 @@ int main() {
     auto barrier = std::make_shared<test_dispatcher_client>(dispatcher);
 
     monitor::initialize_shared_monitor(dispatcher);
-    auto instance = monitor::get_shared_monitor().lock();
     for (bool active : {true, false}) {
       if (!active) {
         monitor::terminate_shared_monitor();
@@ -145,7 +153,7 @@ int main() {
       auto transfer_result = transferred->get_future();
       auto destruction_result = destroyed->get_future();
 
-      if (!barrier->enqueue_to_dispatcher([dispatcher, instance, active, transferred, destroyed, destroyed_before_return] {
+      if (!barrier->enqueue_to_dispatcher([dispatcher, active, transferred, destroyed, destroyed_before_return] {
             auto capture = std::shared_ptr<void>(nullptr, [dispatcher, destroyed, destroyed_before_return](void*) {
               destroyed_before_return->store(true);
               destroyed->set_value(dispatcher->dispatcher_thread());
@@ -155,12 +163,16 @@ int main() {
                 .frontmost_application_changed = [capture](auto) {},
                 .focused_ui_element_changed = [capture = std::move(capture)](auto) {},
             };
-            auto connection = instance->connect(std::move(callbacks));
-            auto moved = !callbacks.frontmost_application_changed &&
-                         !callbacks.focused_ui_element_changed &&
-                         connection.connected() == active;
+            auto connection = monitor::connect_shared(std::move(callbacks));
+            auto handlers_were_taken = !callbacks.frontmost_application_changed &&
+                                       !callbacks.focused_ui_element_changed;
+            auto result_is_expected = connection.connected() == active &&
+                                      handlers_were_taken == active;
             connection.reset();
-            transferred->set_value(moved && destroyed_before_return->load());
+            if (!active) {
+              callbacks = {};
+            }
+            transferred->set_value(result_is_expected && destroyed_before_return->load());
           })) {
         std::abort();
       }

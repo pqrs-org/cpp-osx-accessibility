@@ -53,6 +53,7 @@ public:
     std::function<void(focused_ui_element_snapshot)> focused_ui_element_changed{};
   };
 
+private:
   // Omitted handlers are ignored. Both handlers run on the dispatcher thread.
   // Lvalues are copied. Rvalues are cleared when their handlers are taken.
   // Keep the connection while notifications are needed and reset or destroy
@@ -130,24 +131,8 @@ private:
     active_.store(true);
   }
 
-  void terminate_and_detach() {
-    active_.store(false);
-    unregister_callback();
-
-    detach_from_dispatcher();
-
-    // A caller may retain this monitor and its connection after termination.
-    // Destroy the signal now to disconnect those handles and release handlers.
-    std::shared_ptr<notification_signal> notifications;
-    {
-      std::lock_guard lock(notifications_mutex_);
-      notifications.swap(notifications_);
-    }
-  }
-
 public:
   ~monitor() override {
-    // Also detach if shared_ptr control block allocation fails after construction.
     detach_from_dispatcher();
   }
 
@@ -156,12 +141,8 @@ public:
   // Every successful initialization must be paired with termination before
   // the shared dispatcher is terminated or the last monitor reference is
   // released.
-  // External callers must not retrieve or use the shared monitor until
-  // initialize_shared_monitor returns.
-  // They must also stop using any previously retrieved monitor before
-  // terminate_shared_monitor begins. Keeping a shared_ptr alive preserves the
-  // C++ object, but operations such as trigger target the process-wide Swift
-  // monitor and must not cross monitor lifecycle boundaries.
+  // Calls to connect_shared, async_trigger_shared, and set_shared_configuration
+  // must not overlap termination.
   //
   // terminate_shared_monitor may synchronously wait for a running dispatcher
   // callback to finish. Signal handlers must therefore not synchronously wait
@@ -212,24 +193,48 @@ public:
     }
 
     if (m) {
-      // Perform synchronous cleanup while this local shared_ptr keeps the
-      // monitor alive. Cleanup must not be deferred to the destructor because
-      // another shared_ptr could make the destructor run later on an arbitrary
-      // thread.
-      m->terminate_and_detach();
+      m->active_.store(false);
+      // This synchronizes with the Swift MainActor callback. Once it returns,
+      // no callback there can retain the monitor or enqueue more work.
+      m->unregister_callback();
+      // The public operations must be serialized with termination. After the
+      // MainActor callback has returned, this must be the last reference.
+      if (m.use_count() != 1) {
+        std::abort();
+      }
+      // The destructor detaches and drains dispatcher work before destroying
+      // the notification handlers on this thread.
     }
   }
 
-  // Return a weak_ptr so that retrieving the shared monitor does not by itself
-  // extend its lifetime. A caller may temporarily lock the weak_ptr, but
-  // terminate_shared_monitor explicitly unregisters and detaches the monitor
-  // even while such shared_ptr instances remain alive.
-  [[nodiscard]] static std::weak_ptr<monitor> get_shared_monitor() {
-    std::lock_guard<std::mutex> guard(shared_monitor_mutex_);
-
-    return shared_monitor_;
+  // Keep monitor ownership inside the library. Even a public weak_ptr would
+  // let callers lock it and retain the monitor past terminate_shared_monitor().
+  // Its destructor would then detach on whichever thread drops the last
+  // reference, rather than during the controlled shutdown above.
+  [[nodiscard]] static signal_slot::scoped_connection connect_shared(const handlers& callbacks) {
+    return connect_shared(handlers(callbacks));
   }
 
+  [[nodiscard]] static signal_slot::scoped_connection connect_shared(handlers&& callbacks) {
+    if (auto m = get_shared_monitor()) {
+      return m->connect(std::move(callbacks));
+    }
+    return {};
+  }
+
+  static void async_trigger_shared() {
+    if (auto m = get_shared_monitor()) {
+      m->async_trigger();
+    }
+  }
+
+  static void set_shared_configuration(const configuration& configuration) {
+    if (auto m = get_shared_monitor()) {
+      m->set_configuration(configuration);
+    }
+  }
+
+private:
   // Schedules snapshot retrieval on MainActor, then delivers the snapshot on
   // the dispatcher. Requests are scoped to the current monitor generation.
   // A typical use is to call this immediately after subscribing.
@@ -244,8 +249,7 @@ public:
   // polling tasks, and cached snapshots are synchronously cleared before the
   // new configuration is applied.
   void set_configuration(const configuration& configuration) {
-    // A caller may still hold a shared_ptr after terminate_shared_monitor.
-    // Never let such a stale reference reactivate the process-wide Swift monitor.
+    // Do not reactivate the process-wide Swift monitor during termination.
     if (!active_.load()) {
       return;
     }
@@ -260,9 +264,14 @@ public:
   }
 
 private:
+  static std::shared_ptr<monitor> get_shared_monitor() {
+    std::lock_guard<std::mutex> guard(shared_monitor_mutex_);
+    return shared_monitor_;
+  }
+
   static void static_cpp_callback(int32_t force,
                                   const pqrs_osx_accessibility_snapshot* snapshot) {
-    if (auto m = get_shared_monitor().lock()) {
+    if (auto m = get_shared_monitor()) {
       m->cpp_callback(force, snapshot);
     }
   }

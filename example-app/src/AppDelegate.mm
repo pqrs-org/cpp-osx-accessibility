@@ -100,7 +100,7 @@ NSString* makeDetectionSourceString(pqrs::osx::accessibility::application::detec
       pqrs::dispatcher::extra::get_shared_dispatcher(),
       configuration);
 
-  if (auto monitor = pqrs::osx::accessibility::monitor::get_shared_monitor().lock()) {
+  {
     __weak AppDelegate* appDelegate = self;
 
     const auto onApplicationChanged = [appDelegate](const auto& application_ptr) {
@@ -175,24 +175,22 @@ NSString* makeDetectionSourceString(pqrs::osx::accessibility::application::detec
       });
     };
 
-    _accessibilityConnection = monitor->connect({
+    _accessibilityConnection = pqrs::osx::accessibility::monitor::connect_shared({
         .frontmost_application_changed = onApplicationChanged,
         .focused_ui_element_changed = onFocusedUIElementChanged,
     });
-    monitor->async_trigger();
+    pqrs::osx::accessibility::monitor::async_trigger_shared();
   }
 }
 
 - (void)monitoringOptionChanged:(id)sender {
   (void)sender;
 
-  if (auto monitor = pqrs::osx::accessibility::monitor::get_shared_monitor().lock()) {
-    monitor->set_configuration({
-        .frontmost_application = self.frontmostApplicationCheckbox.state == NSControlStateValueOn,
-        .focused_ui_element = self.focusedUIElementCheckbox.state == NSControlStateValueOn,
-        .focused_window = self.focusedWindowCheckbox.state == NSControlStateValueOn,
-    });
-  }
+  pqrs::osx::accessibility::monitor::set_shared_configuration({
+      .frontmost_application = self.frontmostApplicationCheckbox.state == NSControlStateValueOn,
+      .focused_ui_element = self.focusedUIElementCheckbox.state == NSControlStateValueOn,
+      .focused_window = self.focusedWindowCheckbox.state == NSControlStateValueOn,
+  });
 }
 
 - (void)applicationWillTerminate:(NSNotification*)notification {
