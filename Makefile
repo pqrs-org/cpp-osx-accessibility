@@ -10,7 +10,7 @@ CLANG_FORMAT_FILES = \
 all: format
 
 .PHONY: format
-format: clang-format swift-format swiftlint
+format: clang-format swift-format swiftlint xcode-project-format
 	clang-format -i -- vendor/pqrs-vendor-lock.json
 
 clang-format:
@@ -21,3 +21,8 @@ swift-format:
 
 swiftlint:
 	swiftlint
+
+.PHONY: xcode-project-format
+xcode-project-format:
+	xcrun xcprojformatter --update example-app/AccessibilityMonitorExample.xcodeproj
+	xcrun xcprojformatter --update tests/swift/AccessibilityMonitorTests.xcodeproj
